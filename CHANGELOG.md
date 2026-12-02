@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2
+
+- Add guided provider setup and removal through Posit Assistant when the legacy command pair is unavailable.
+- Log detected host and Assistant versions, provider commands, and the chosen setup path.
+- Add automated capability checks. Live guided setup on Desktop and Workbench remains to be verified.
+
 ## 0.5.0
 
 - Show the last reported 5-hour and 7-day plan balances and reset times when a Responses reply includes Codex-format quota headers.

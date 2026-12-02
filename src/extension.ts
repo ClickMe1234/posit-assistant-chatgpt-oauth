@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { ADD, REMOVE, EDITOR, providerMechanism } from './provider-registration';
 import * as vscode from 'vscode';
 import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -108,51 +110,101 @@ export async function activate(context: vscode.ExtensionContext) {
       } finally { listener.dispose(); }
     });
   };
-  const authExtension = async () => {
-    const extension = vscode.extensions.getExtension('positron.authentication');
-    if (extension) await extension.activate();
+  const detectProviderMechanism = async () => {
+    const assistant = vscode.extensions.getExtension('posit.assistant');
+    const authExtension = vscode.extensions.getExtension('positron.authentication');
+    const activations = await Promise.allSettled([assistant?.activate(), authExtension?.activate()]);
     const commands = await vscode.commands.getCommands(true);
-    if (!commands.includes('authentication.addCustomProvider') || !commands.includes('authentication.removeCustomProvider')) throw new BridgeError(501, 'provider_api_unavailable', 'This Positron or Positron Pro release lacks the add/remove custom-provider commands. A compatible Positron 2026.09+ build with its authentication component is required; check the IDE version with your Workbench administrator.');
+    const mechanism = providerMechanism(
+      activations[0].status === 'rejected' ? commands.filter(command => command !== EDITOR) : commands
+    );
+    const product = await readFile(join(vscode.env.appRoot, 'product.json'), 'utf8')
+      .then(raw => JSON.parse(raw)).catch(() => ({}));
+    output.appendLine(JSON.stringify({
+      appName: vscode.env.appName, ideVersion: product.positronVersion ?? 'unknown',
+      vscodeVersion: vscode.version, assistantVersion: assistant?.packageJSON.version ?? 'unknown',
+      commands: commands.filter(command => [ADD, REMOVE, EDITOR].includes(command)),
+      activation: activations.map(result => result.status), mechanism
+    }));
+    if (mechanism === 'unavailable') throw new BridgeError(501, 'provider_api_unavailable',
+      'No supported provider setup is available. Enable Posit Assistant and check ChatGPT OAuth output for the available commands. On Workbench, ask your administrator whether custom providers are allowed.');
+    return mechanism;
   };
+
+  const guideAssistantSetup = async (baseUrl: string) => {
+    const action = await vscode.window.showInformationMessage(
+      'Add the ChatGPT OAuth provider in Posit Assistant', {
+        modal: true,
+        detail: `Add a custom provider of type OpenAI. Set its name to ${PROVIDER_NAME} and its Base URL to ${baseUrl}. Paste the copied local bridge key into API Key, save, then run Connect Posit Assistant again. Replace the clipboard contents afterward if your clipboard retains secrets.`
+      }, 'Copy bridge key and open providers');
+    if (!action) return;
+    const credential = await context.secrets.get(BRIDGE_SECRET);
+    if (!credential) throw new BridgeError(409, 'bridge_credential_missing', 'Reload, then run Connect Posit Assistant again.');
+    await context.globalState.update('pendingProviderUrl', baseUrl);
+    await vscode.env.clipboard.writeText(credential);
+    await vscode.commands.executeCommand(EDITOR);
+  };
+
   const connectAssistant = async () => {
-    await authExtension(); const activeBridge = await ensureBridge(); const models = await discover();
+    const mechanism = await detectProviderMechanism(); const activeBridge = await ensureBridge(); const models = await discover();
     const config = await readConfig(configPath); const existing = config.value.providers?.custom?.[PROVIDER_NAME];
-    if (existing && (!context.globalState.get('ownsProvider', false) || existing.type !== 'openai' || existing.baseUrl !== activeBridge.baseUrl)) throw new BridgeError(409, 'provider_name_conflict', `An unrelated provider named ${PROVIDER_NAME} exists. It was preserved.`);
+    const guided = mechanism === 'assistant-editor';
+    const pending = guided && context.globalState.get('pendingProviderUrl') === activeBridge.baseUrl;
+    const owned = context.globalState.get('ownsProvider', false);
+    if (existing && (!(owned || pending) || existing.type !== 'openai' || existing.baseUrl !== activeBridge.baseUrl)) throw new BridgeError(409, 'provider_name_conflict', `An unrelated provider named ${PROVIDER_NAME} exists. It was preserved.`);
     const backup = await backupConfig(configPath, context.globalStorageUri.fsPath);
     await context.globalState.update('lastProviderBackup', backup);
-    if (existing) await vscode.commands.executeCommand('authentication.removeCustomProvider', { name: PROVIDER_NAME });
-    await vscode.commands.executeCommand('authentication.addCustomProvider', { name: PROVIDER_NAME, kind: 'openai', baseUrl: activeBridge.baseUrl, apiKey: await context.secrets.get(BRIDGE_SECRET), modelIds: models.map(model => model.slug) });
+    if (guided && !existing) {
+      await guideAssistantSetup(activeBridge.baseUrl);
+      return { pending: true };
+    }
+    if (!guided) {
+      if (existing) await vscode.commands.executeCommand(REMOVE, { name: PROVIDER_NAME });
+      await vscode.commands.executeCommand(ADD, { name: PROVIDER_NAME, kind: 'openai', baseUrl: activeBridge.baseUrl, apiKey: await context.secrets.get(BRIDGE_SECRET), modelIds: models.map(model => model.slug) });
+    }
     await context.globalState.update('ownsProvider', true);
-    await updateOwnedProvider(configPath, activeBridge.baseUrl, models);
+    await updateOwnedProvider(configPath, activeBridge.baseUrl, models, !guided);
+    await context.globalState.update('pendingProviderUrl', undefined);
     await context.globalState.update('providerMetadataVersion', PROVIDER_METADATA_VERSION);
     output.appendLine(`Assistant provider connected. Configuration backup: ${backup}`);
     void vscode.window.showInformationMessage(`Select ${PROVIDER_NAME} in Posit Assistant’s model picker to use your ChatGPT plan.`, 'Open Assistant').then(action => { if (action) void vscode.commands.executeCommand('posit-assistant.open'); });
     return { provider: PROVIDER_NAME, baseUrl: activeBridge.baseUrl, backup, models: models.map(model => model.slug) };
   };
   const disconnectAssistant = async () => {
-    if (!context.globalState.get('ownsProvider', false)) return { removed: false };
+    const owned = context.globalState.get('ownsProvider', false);
+    const pendingUrl = context.globalState.get<string>('pendingProviderUrl');
+    if (!owned && !pendingUrl) return { removed: false };
     const { value } = await readConfig(configPath);
     const entry = value.providers?.custom?.[PROVIDER_NAME];
     if (entry) {
-      if (entry.type !== 'openai' || !/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(entry.baseUrl ?? '')) throw new BridgeError(409, 'provider_changed', 'The owned provider was replaced with another endpoint. It was preserved; remove its saved local credential through Positron’s provider dialog.');
-      await authExtension();
+      if ((!owned && entry.baseUrl !== pendingUrl) || entry.type !== 'openai' || !/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(entry.baseUrl ?? '')) throw new BridgeError(409, 'provider_changed', 'The owned provider was replaced with another endpoint. It was preserved; remove its saved local credential through Positron’s provider dialog.');
+      if (await detectProviderMechanism() === 'assistant-editor') {
+        const action = await vscode.window.showInformationMessage(
+          `Delete ${PROVIDER_NAME} in Posit Assistant’s provider editor, then run Remove Assistant Provider again.`, 'Open providers');
+        if (action) await vscode.commands.executeCommand(EDITOR);
+        return { removed: false, pending: true };
+      }
       await backupConfig(configPath, context.globalStorageUri.fsPath);
-      await vscode.commands.executeCommand('authentication.removeCustomProvider', { name: PROVIDER_NAME });
+      await vscode.commands.executeCommand(REMOVE, { name: PROVIDER_NAME });
     }
     await context.globalState.update('ownsProvider', false);
+    await context.globalState.update('pendingProviderUrl', undefined);
     return { removed: true };
   };
   const signOut = async () => {
     bridge?.cancelAll();
     await workbench.clear();
     let cleanupError: unknown;
-    try { await disconnectAssistant(); } catch (error) { cleanupError = error; }
+    let removalPending = false;
+    try { removalPending = (await disconnectAssistant()).pending === true; } catch (error) { cleanupError = error; }
     const confirmed = await auth.signOut(true);
     await bridge?.stop(); bridge = undefined;
     await context.secrets.delete(BRIDGE_SECRET); await updateBar();
     if (!confirmed) void vscode.window.showWarningMessage('Local tokens were removed. Remote revocation was not confirmed; disconnect this app in ChatGPT Settings.');
     if (cleanupError) throw cleanupError;
-    void vscode.window.showInformationMessage('Signed out. Local credentials and the Assistant provider were removed.');
+    void vscode.window.showInformationMessage(removalPending
+      ? 'Signed out and stopped the bridge. Delete the provider in Posit Assistant to remove its saved bridge key.'
+      : 'Signed out. Local credentials and the Assistant provider were removed.');
     return { signedOut: true, remoteRevocationConfirmed: confirmed };
   };
   const status = async () => {

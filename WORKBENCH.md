@@ -1,6 +1,6 @@
 # Positron Pro on Posit Workbench
 
-Version 0.3.0 permits the server Node extension host used by browser-based Positron Pro. Desktop Positron still prefers its local UI host. This is an experimental integration: automated checks pass, but no live Workbench session has been exercised by the maintainer. A compatible Positron Pro 2026.09+ build must expose the custom-provider add/remove commands and allow custom providers. Administrator-enforced restrictions remain in effect.
+Version 0.3.0 permits the server Node extension host used by browser-based Positron Pro. Desktop Positron still prefers its local UI host. This is an experimental integration: automated checks pass, but no live Workbench session has been exercised by the maintainer. A compatible Positron Pro 2026.09+ build must allow custom providers and expose either the legacy add/remove command pair or the Assistant provider editor. Administrator-enforced restrictions remain in effect.
 
 ## Why sign-in has an extra step
 
@@ -22,10 +22,12 @@ No further transfer is needed for normal access-token renewal. Workbench owns it
 
 ## Requirements and troubleshooting
 
+- If Connect opens guided setup, add the provider in Assistant using the displayed server loopback address and copied local bridge key, then run Connect again. For removal, delete the entry in Assistant's provider editor. Guided setup has not been verified in a live Workbench session.
+
 - Workbench needs outbound HTTPS access to `auth.openai.com` and `api.openai.com`, writable per-user extension storage, working SecretStorage and permission to configure a custom Assistant provider. If your administrator manages these settings, use their approved configuration.
 - The bridge remains bound to `127.0.0.1`, with a random secure credential. Do not publish or forward its port. Assistant must run in the same server/network namespace; this package does not expose a public inference service.
 - A “configured for desktop” error on an old VSIX is addressed by the new `extensionKind: ["ui", "workspace"]` declaration. Install 0.3.0 into the server and reload. This does not make a Node extension a pure browser extension.
-- If custom-provider commands are unavailable, record **Help > About** version details and **View > Output > ChatGPT OAuth**. The extension reports the missing capability instead of claiming that all Workbench versions work. Do not share tokens, transfer JSON or unredacted account status.
+- If neither provider setup option is available, record **Help > About** version details and **View > Output > ChatGPT OAuth**. The extension reports the missing capability instead of claiming that all Workbench versions work. Do not share tokens, transfer JSON or unredacted account status.
 - Expired, modified or wrong-installation files are rejected. Prepare a new request rather than editing the files. If the import reports an expired ID token, repeat authorization promptly.
 - Use one active Workbench session with this provider per default port. A second bridge on the same server may need a different **ChatGPT OAuth: Port**, followed by reload and reconnect.
 - Use **ChatGPT OAuth: Sign Out** inside Workbench before uninstalling. It removes imported tokens, pending transfer keys and the owned provider and attempts remote revocation. The desktop connection is separate. Workbench administrators control the server; SecretStorage does not protect credentials from a fully privileged server administrator.
